@@ -1,0 +1,9 @@
+# Optional: "docker compose up -d" keeps yt2insta running in the background,
+# and it starts again by itself when Docker starts.
+services:
+  yt2insta:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./.env:/config/.env       # your settings (the program also saves the renewed token here)
+      - ./data:/data              # history, log and the downloaded cloudflared
