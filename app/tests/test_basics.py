@@ -229,3 +229,22 @@ def test_make_cover_removes_black_bars_and_fills_9_16(tmp_path: Path, monkeypatc
     assert r > 180 and g < 80 and b < 80  # left edge is the red picture, not a black bar
     size = subprocess.run([youtube.ffmpeg_path(), "-i", str(cover)], capture_output=True, text=True).stderr
     assert "1080x1920" in size
+
+
+def test_tunnel_failure_falls_back_to_litterbox(tmp_path: Path, monkeypatch):
+    import contextlib
+
+    @contextlib.contextmanager
+    def broken(*a, **k):
+        raise RuntimeError("quick tunnel provisioning failed with status 429")
+        yield
+
+    monkeypatch.setattr(hosting, "cloudflared_urls", broken)
+    monkeypatch.setattr(hosting.time, "sleep", lambda s: None)
+    monkeypatch.setattr(hosting, "litterbox_upload", lambda path, log: f"https://litter/{path.name}")
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    messages = []
+    with hosting.public_urls([video], "cloudflared", tmp_path, messages.append) as urls:
+        assert urls == ["https://litter/v.mp4"]
+    assert sum("failed" in m for m in messages) == 3

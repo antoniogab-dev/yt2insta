@@ -242,11 +242,28 @@ def public_urls(file_paths: list[Path], method: str, bin_dir: Path,
     """Puts the files online for as long as the `with` block runs. Yields one URL per file."""
     if not file_paths:
         yield []
-    elif method == "litterbox":
+        return
+    if method == "litterbox":
         yield [litterbox_upload(path, log) for path in file_paths]
-    else:
-        with cloudflared_urls(file_paths, bin_dir, log) as urls:
-            yield urls
+        return
+    # Cloudflare's free quick tunnels sometimes refuse new tunnels for a while
+    # (error 429, "too many requests"). Try a couple more times, then fall back
+    # to litterbox so the post still goes out.
+    stack = contextlib.ExitStack()
+    urls = None
+    with stack:
+        for attempt in range(1, 4):
+            try:
+                urls = stack.enter_context(cloudflared_urls(file_paths, bin_dir, log))
+                break
+            except Exception as error:
+                log(f"Cloudflare temporary address failed (try {attempt} of 3): {str(error).strip().splitlines()[-1][:200]}")
+                if attempt < 3:
+                    time.sleep(20 * attempt)
+        if urls is None:
+            log("Using litterbox instead for this post.")
+            urls = [litterbox_upload(path, log) for path in file_paths]
+        yield urls
 
 
 @contextlib.contextmanager
