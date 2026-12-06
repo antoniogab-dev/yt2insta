@@ -53,6 +53,9 @@ class Config:
     caption_template: str = DEFAULT_CAPTION
     hosting: str = "cloudflared"  # "cloudflared" or "litterbox"
     share_to_feed: bool = True
+    use_youtube_thumbnail: bool = True
+    plain_mentions: bool = True
+    caption_as_comment: bool = True
     data_dir: Path = field(default_factory=lambda: Path("data"))
     env_path: Path | None = None
 
@@ -76,6 +79,9 @@ class Config:
             caption_template=get("CAPTION_TEMPLATE", DEFAULT_CAPTION),
             hosting=get("HOSTING", "cloudflared").strip().lower(),
             share_to_feed=_bool(get("SHARE_TO_FEED"), True),
+            use_youtube_thumbnail=_bool(get("USE_YOUTUBE_THUMBNAIL"), True),
+            plain_mentions=_bool(get("PLAIN_MENTIONS"), True),
+            caption_as_comment=_bool(get("CAPTION_AS_COMMENT"), True),
             data_dir=data_dir,
             env_path=env_path,
         )

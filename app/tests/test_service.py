@@ -13,13 +13,17 @@ class FakeInstagram:
 
     def __init__(self):
         self.posted = []
+        self.covers = []
+        self.comments = []
         self.token = "T"
 
-    def upload_reel(self, path, caption, share_to_feed=True):
+    def upload_reel(self, path, caption, share_to_feed=True, cover_url=""):
+        self.covers.append(cover_url)
         self.posted.append((f"direct:{path.name}", caption))
         return "C"
 
-    def create_reel(self, url, caption, share_to_feed=True):
+    def create_reel(self, url, caption, share_to_feed=True, cover_url=""):
+        self.covers.append(cover_url)
         self.posted.append((url, caption))
         return "C"
 
@@ -29,8 +33,15 @@ class FakeInstagram:
     def publish(self, container):
         return f"M{len(self.posted)}"
 
-    def permalink(self, media_id):
-        return f"https://instagram.com/reel/{media_id}"
+    last_publish_issue = ""
+    drop_caption = False
+
+    def media_info(self, media_id):
+        return {"permalink": f"https://instagram.com/reel/{media_id}", "caption": "" if self.drop_caption else "x"}
+
+    def comment(self, media_id, message):
+        self.comments.append((media_id, message))
+        return "K1"
 
     def refresh_token(self):
         return "NEW", 60 * 86400
@@ -49,15 +60,22 @@ def make(tmp_path: Path, monkeypatch, uploads, shorts):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{vid}.mp4"
         path.write_bytes(b"x")
-        return path, {"title": f"T{vid}", "description": f"D{vid}", "width": 1080, "height": 1920, "duration": 30}
+        return path, {"id": vid, "title": f"T{vid}", "description": f"D{vid}", "width": 1080, "height": 1920, "duration": 30}
 
     monkeypatch.setattr(youtube, "download", fake_download)
 
     @contextlib.contextmanager
-    def fake_url(path, method, bin_dir, log):
-        yield f"https://tmp/{path.name}"
+    def fake_urls(paths, method, bin_dir, log):
+        yield [f"https://tmp/{p.name}" for p in paths]
 
-    monkeypatch.setattr(service.hosting, "public_url", fake_url)
+    monkeypatch.setattr(service.hosting, "public_urls", fake_urls)
+
+    def fake_cover(info, folder):
+        cover = folder / "cover.jpg"
+        cover.write_bytes(b"jpg")
+        return cover
+
+    monkeypatch.setattr(youtube, "make_cover", fake_cover)
     return reposter, ig, config
 
 
@@ -76,6 +94,7 @@ def test_first_run_ignores_old_then_posts_new_shorts_in_order(tmp_path, monkeypa
     assert reposter.check_once() == 2
     assert [p[0] for p in ig.posted] == ["https://tmp/new11111111.mp4", "https://tmp/new22222222.mp4"]
     assert ig.posted[0][1] == "Tnew11111111\n\nDnew11111111"
+    assert ig.covers[0] == "https://tmp/cover.jpg"
     assert reposter.check_once() == 0  # nothing posted twice
     assert reposter.store.video("long1111111")["status"] == "not_short"
     assert not (tmp_path / "data" / "downloads" / "new11111111").exists()
@@ -112,12 +131,18 @@ def test_facebook_token_uploads_without_hosting(tmp_path, monkeypatch):
     reposter.check_once()
     uploads.append(v("fb111111111"))
 
-    def no_hosting(*a, **k):
-        raise AssertionError("hosting must not be used with a Facebook token")
+    hosted = []
 
-    monkeypatch.setattr(service.hosting, "public_url", no_hosting)
+    @contextlib.contextmanager
+    def only_cover(paths, method, bin_dir, log):
+        hosted.extend(p.name for p in paths)
+        yield [f"https://tmp/{p.name}" for p in paths]
+
+    monkeypatch.setattr(service.hosting, "public_urls", only_cover)
     assert reposter.check_once() == 1
     assert ig.posted[0][0] == "direct:fb111111111.mp4"
+    assert hosted == ["cover.jpg"]  # only the cover goes online; the video is uploaded directly
+    assert ig.covers == ["https://tmp/cover.jpg"]
     reposter.refresh_token_if_due()  # no-op for Facebook tokens
 
 
@@ -136,3 +161,14 @@ def test_direct_upload_failure_falls_back_to_hosting(tmp_path, monkeypatch):
     uploads.append(v("fb222222222"))
     assert reposter.check_once() == 1
     assert ig.posted[0][0] == "https://tmp/fb222222222.mp4"
+
+
+def test_dropped_caption_goes_to_first_comment(tmp_path, monkeypatch):
+    uploads = []
+    reposter, ig, _ = make(tmp_path, monkeypatch, uploads, {"cap11111111": True})
+    reposter.check_once()
+    uploads.append(v("cap11111111"))
+    ig.drop_caption = True
+    ig.last_publish_issue = "CAPTION_NOT_ATTACHED"
+    assert reposter.check_once() == 1
+    assert ig.comments == [("M1", "Tcap11111111\n\nDcap11111111")]

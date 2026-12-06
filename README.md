@@ -11,8 +11,9 @@ It is separate from CutForge on purpose. The code lives in `app/yt2insta/`, and 
 3. **Downloading:** it uses yt-dlp (the same tool CutForge uses) and saves an MP4, the format Instagram accepts.
 4. **Getting the video to Instagram:** with the token new Meta apps give (starts with `EAA`, see step 3), the video is uploaded straight from your PC. With an older Instagram token (starts with `IG`), the API does not accept a file sent straight from your PC; it asks for a **public link** to the video and fetches it from there. So the program opens a temporary `https://xxxx.trycloudflare.com` address (Cloudflare Quick Tunnel, free, no account) that points only to that file, under a secret random path. Once Instagram has fetched it, the address closes and the file is deleted.
    - If that fails on your PC, set `HOSTING=litterbox` in `.env`: the video goes to a free site that deletes it after 1 hour.
-5. **Posting:** it uses the official Instagram API (the same one paid tools like Repurpose use).
-6. **On the first run** it only takes note of the videos already on the channel and does **not** post any of them. From then on, every new Short goes to Instagram, in the same order.
+5. **Cover:** the Reel cover is the Short's YouTube thumbnail (your custom one, if you set it). The program cuts away black bars and zooms in until it fills a vertical 9:16 cover, then puts it online for a few minutes (the same temporary address as above) so Instagram can fetch it. Turn it off with `USE_YOUTUBE_THUMBNAIL=false`.
+6. **Posting:** it uses the official Instagram API (the same one paid tools like Repurpose use).
+7. **On the first run** it only takes note of the videos already on the channel and does **not** post any of them. From then on, every new Short goes to Instagram, in the same order.
 
 ## Setup, step by step (only once)
 
@@ -96,5 +97,10 @@ The history, the log (`yt2insta.log`) and the downloaded cloudflared are kept in
 
 - Up to 100 API posts every 24 hours.
 - Captions up to 2,200 characters and 30 hashtags (the program trims the extra by itself).
+- If the caption has @names Instagram can't tag (like your TikTok or YouTube handle), Instagram drops the whole caption. So the program keeps @names as plain text: they look the same but don't tag anyone. Set `PLAIN_MENTIONS=false` to turn this off.
 - If a Short fails, it tries again on the next checks (up to 5 times). See why with `history`.
 - The Short's music goes along with the video, but Instagram may mute or block copyrighted music.
+
+## When the caption goes missing
+
+Instagram can publish a Reel and silently drop its caption when the caption "fails an integrity check" (Meta's words; it doesn't say what the check looks at). When that happens the log says so, and the program posts the caption as the **first comment** instead. Turn this off with `CAPTION_AS_COMMENT=false`.

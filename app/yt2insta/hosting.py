@@ -37,14 +37,12 @@ _TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 
 # -- tiny file server ------------------------------------------------------------------
-def _make_handler(file_path: Path, secret_path: str):
-    size = file_path.stat().st_size
-
-    class OneFileHandler(http.server.BaseHTTPRequestHandler):
+def _make_handler(files: dict[str, Path]):
+    class FilesHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):  # keep the console quiet
             pass
 
-        def _range(self) -> tuple[int, int] | None:
+        def _range(self, size: int) -> tuple[int, int] | None:
             header = self.headers.get("Range", "")
             match = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
             if not match or (not match.group(1) and not match.group(2)):
@@ -59,13 +57,16 @@ def _make_handler(file_path: Path, secret_path: str):
             return start, min(end, size - 1)
 
         def _serve(self, body: bool) -> None:
-            if self.path.split("?")[0] != secret_path:
+            file_path = files.get(self.path.split("?")[0])
+            if file_path is None:
                 self.send_error(404)
                 return
-            byte_range = self._range()
+            size = file_path.stat().st_size
+            content_type = "image/jpeg" if file_path.suffix.lower() in {".jpg", ".jpeg"} else "video/mp4"
+            byte_range = self._range(size)
             start, end = byte_range or (0, size - 1)
             self.send_response(206 if byte_range else 200)
-            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(end - start + 1))
             if byte_range:
@@ -92,21 +93,27 @@ def _make_handler(file_path: Path, secret_path: str):
         def do_HEAD(self):
             self._serve(body=False)
 
-    return OneFileHandler
+    return FilesHandler
+
+
+@contextlib.contextmanager
+def serve_files(file_paths: list[Path]) -> Iterator[tuple[int, list[str]]]:
+    """Serves the files on 127.0.0.1 at a random port, each under its own secret path."""
+    paths = [f"/{secrets.token_urlsafe(24)}/{quote(p.name)}" for p in file_paths]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(dict(zip(paths, file_paths))))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1], paths
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @contextlib.contextmanager
 def serve_file(file_path: Path) -> Iterator[tuple[int, str]]:
-    """Serves one file on 127.0.0.1 at a random port and secret path. Yields (port, path)."""
-    secret_path = f"/{secrets.token_urlsafe(24)}/{quote(file_path.name)}"
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(file_path, secret_path))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield server.server_address[1], secret_path
-    finally:
-        server.shutdown()
-        server.server_close()
+    with serve_files([file_path]) as (port, paths):
+        yield port, paths[0]
 
 
 # -- cloudflared -----------------------------------------------------------------------
@@ -154,10 +161,10 @@ def _free_port() -> int:
 
 
 @contextlib.contextmanager
-def cloudflared_url(file_path: Path, bin_dir: Path, log: Callable[[str], None] = print,
-                    start_timeout: float = 90) -> Iterator[str]:
+def cloudflared_urls(file_paths: list[Path], bin_dir: Path, log: Callable[[str], None] = print,
+                     start_timeout: float = 90) -> Iterator[list[str]]:
     binary = find_cloudflared(bin_dir, log)
-    with serve_file(file_path) as (port, secret_path):
+    with serve_files(file_paths) as (port, secret_paths):
         process = subprocess.Popen(
             [str(binary), "tunnel", "--no-autoupdate", "--metrics", f"127.0.0.1:{_free_port()}",
              "--url", f"http://127.0.0.1:{port}"],
@@ -186,9 +193,9 @@ def cloudflared_url(file_path: Path, bin_dir: Path, log: Callable[[str], None] =
             if not found:
                 tail = "".join(output[-5:]).strip()
                 raise RuntimeError(f"The cloudflared tunnel did not open. {tail}")
-            public = found[0] + secret_path
-            _wait_reachable(public, deadline=time.monotonic() + start_timeout)
-            log("Video available at a temporary address (Cloudflare).")
+            public = [found[0] + path for path in secret_paths]
+            _wait_reachable(public[0], deadline=time.monotonic() + start_timeout)
+            log("Files available at a temporary address (Cloudflare).")
             yield public
         finally:
             process.terminate()
@@ -214,12 +221,12 @@ def _wait_reachable(url: str, deadline: float) -> None:
 
 # -- litterbox ---------------------------------------------------------------------------
 def litterbox_upload(file_path: Path, log: Callable[[str], None] = print) -> str:
-    log("Uploading the video to litterbox (deleted automatically after 1 hour)...")
+    log(f"Uploading {file_path.name} to litterbox (deleted automatically after 1 hour)...")
     with file_path.open("rb") as f:
         response = httpx.post(
             LITTERBOX_API,
             data={"reqtype": "fileupload", "time": "1h"},
-            files={"fileToUpload": (file_path.name, f, "video/mp4")},
+            files={"fileToUpload": (file_path.name, f, "image/jpeg" if file_path.suffix.lower() == ".jpg" else "video/mp4")},
             timeout=600,
         )
     response.raise_for_status()
@@ -230,9 +237,19 @@ def litterbox_upload(file_path: Path, log: Callable[[str], None] = print) -> str
 
 
 @contextlib.contextmanager
-def public_url(file_path: Path, method: str, bin_dir: Path, log: Callable[[str], None] = print) -> Iterator[str]:
-    if method == "litterbox":
-        yield litterbox_upload(file_path, log)
+def public_urls(file_paths: list[Path], method: str, bin_dir: Path,
+                log: Callable[[str], None] = print) -> Iterator[list[str]]:
+    """Puts the files online for as long as the `with` block runs. Yields one URL per file."""
+    if not file_paths:
+        yield []
+    elif method == "litterbox":
+        yield [litterbox_upload(path, log) for path in file_paths]
     else:
-        with cloudflared_url(file_path, bin_dir, log) as url:
-            yield url
+        with cloudflared_urls(file_paths, bin_dir, log) as urls:
+            yield urls
+
+
+@contextlib.contextmanager
+def public_url(file_path: Path, method: str, bin_dir: Path, log: Callable[[str], None] = print) -> Iterator[str]:
+    with public_urls([file_path], method, bin_dir, log) as urls:
+        yield urls[0]

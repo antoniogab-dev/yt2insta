@@ -81,7 +81,7 @@ def _fake_instagram(statuses: list[str]):
         if path.endswith("/C1"):
             return httpx.Response(200, json={"status_code": statuses.pop(0)})
         if path.endswith("/M1"):
-            return httpx.Response(200, json={"permalink": "https://www.instagram.com/reel/x/"})
+            return httpx.Response(200, json={"permalink": "https://www.instagram.com/reel/x/", "caption": "legenda"})
         if path.endswith("/me"):
             return httpx.Response(200, json={"user_id": "17841", "username": "eu"})
         return httpx.Response(404, json={"error": {"message": "?"}})
@@ -97,8 +97,9 @@ def test_instagram_publish_flow():
     assert ig.publish(container) == "M1"
     assert ig.permalink("M1").endswith("/reel/x/")
     create = next(c for c in calls if c.url.path.endswith("/media"))
-    body = create.content.decode()
-    assert "media_type=REELS" in body and "caption=legenda" in body and "/17841/media" in str(create.url)
+    query = create.url.params
+    assert query["media_type"] == "REELS" and query["caption"] == "legenda" and "/17841/media" in str(create.url)
+    assert "cover_url" not in query
 
 
 def test_instagram_error_status():
@@ -151,7 +152,7 @@ def test_facebook_token_finds_page_and_uploads_directly(tmp_path: Path):
     video.write_bytes(b"abc")
     assert ig.upload_reel(video, "legenda") == "C9"
     create = next(c for c in calls if c.url.path.endswith("/1784/media"))
-    assert "upload_type=resumable" in create.content.decode() and "video_url" not in create.content.decode()
+    assert create.url.params["upload_type"] == "resumable" and "video_url" not in create.url.params
 
 
 def test_unified_login_token_uses_assigned_accounts():
@@ -174,3 +175,57 @@ def test_facebook_token_with_known_user_id():
     ig = Instagram("EAAsys" + "s" * 60, "17841480849139424",
                    client=httpx.Client(transport=httpx.MockTransport(handler)))
     assert ig.account().username == "eu"
+
+
+def test_caption_with_accents_and_cover_go_in_query():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(request.url.params)
+        return httpx.Response(200, json={"id": "C1"})
+
+    ig = Instagram("IG" + "t" * 60, "1", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    ig.create_reel("https://x/v.mp4", "A ORIGEM do OTÁRIO\n\n#palavras", cover_url="https://i.ytimg.com/vi/x/oar2.jpg")
+    assert seen["caption"] == "A ORIGEM do OTÁRIO\n\n#palavras"
+    assert seen["cover_url"] == "https://i.ytimg.com/vi/x/oar2.jpg"
+
+
+def test_best_thumbnail_prefers_vertical_jpeg():
+    info = {"id": "abc", "thumbnails": [
+        {"url": "https://i.ytimg.com/vi/abc/maxresdefault.jpg", "width": 1280, "height": 720},
+        {"url": "https://i.ytimg.com/vi_webp/abc/maxresdefault.webp", "width": 1280, "height": 720},
+        {"url": "https://i.ytimg.com/vi/abc/oar2.jpg?sqp=x&rs=y", "width": 1080, "height": 1920},
+    ]}
+    assert youtube.best_thumbnail(info).startswith("https://i.ytimg.com/vi/abc/oar2.jpg")
+    info["thumbnails"].pop()
+    assert youtube.best_thumbnail(info) == "https://i.ytimg.com/vi/abc/maxresdefault.jpg"
+    assert youtube.best_thumbnail({"id": "abc"}) == "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+
+
+def test_mentions_become_plain_text():
+    desc = "TikTok: @azphilosophyofc\nInstagram: @azphilosophy\nemail a@b.com @@x"
+    text = build_caption("{description}", "", desc)
+    assert "@⁠azphilosophyofc" in text and "@⁠azphilosophy\n" in text
+    assert "a@b.com" in text
+    assert text.replace("⁠", "") == desc
+    assert build_caption("{description}", "", desc, plain_mentions=False) == desc
+
+
+def test_make_cover_removes_black_bars_and_fills_9_16(tmp_path: Path, monkeypatch):
+    import subprocess
+
+    # 1280x720 thumbnail: black bars left/right around a 405x720 red picture.
+    thumb = tmp_path / "thumb.jpg"
+    subprocess.run([youtube.ffmpeg_path(), "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=black:s=1280x720", "-f", "lavfi", "-i", "color=red:s=404x720",
+                    "-filter_complex", "[0][1]overlay=438:0", "-frames:v", "1", str(thumb)], check=True)
+    monkeypatch.setattr(youtube, "_client", lambda: httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, content=thumb.read_bytes()))))
+    cover = youtube.make_cover({"id": "abc"}, tmp_path / "work")
+    assert cover is not None
+    probe = subprocess.run([youtube.ffmpeg_path(), "-i", str(cover), "-vf", "crop=60:60:0:930,scale=1:1",
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True)
+    r, g, b = probe.stdout[:3]
+    assert r > 180 and g < 80 and b < 80  # left edge is the red picture, not a black bar
+    size = subprocess.run([youtube.ffmpeg_path(), "-i", str(cover)], capture_output=True, text=True).stderr
+    assert "1080x1920" in size

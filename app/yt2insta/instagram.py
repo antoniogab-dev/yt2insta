@@ -46,6 +46,7 @@ class Instagram:
         self.token = access_token
         self.user_id = user_id
         self.page_token_found = False  # True when a Facebook user token was swapped for the Page token
+        self.last_publish_issue = ""
         self.http = client or httpx.Client(timeout=60)
         self.sleep = sleep
 
@@ -79,8 +80,11 @@ class Instagram:
     def _get(self, path: str, **params) -> dict:
         return self._check(self.http.get(self._url(path), params={**params, "access_token": self.token}))
 
-    def _post(self, path: str, **data) -> dict:
-        return self._check(self.http.post(self._url(path), data={**data, "access_token": self.token}))
+    def _post(self, path: str, **params) -> dict:
+        # Parameters go in the query string, exactly like Meta's own examples:
+        # some fields (like caption) were silently dropped when sent in the body.
+        params = {k: v for k, v in params.items() if v not in (None, "")}
+        return self._check(self.http.post(self._url(path), params={**params, "access_token": self.token}))
 
     # -- account -------------------------------------------------------------------
     def account(self) -> Account:
@@ -157,18 +161,19 @@ class Instagram:
         return self.user_id
 
     # -- publishing ----------------------------------------------------------------
-    def create_reel(self, video_url: str, caption: str, share_to_feed: bool = True) -> str:
-        """Instagram token: Instagram fetches the video from a public URL."""
+    def create_reel(self, video_url: str, caption: str, share_to_feed: bool = True, cover_url: str = "") -> str:
+        """Instagram fetches the video from a public URL."""
         data = self._post(
             f"{self._uid()}/media",
             media_type="REELS",
             video_url=video_url,
             caption=caption,
+            cover_url=cover_url,
             share_to_feed="true" if share_to_feed else "false",
         )
         return data["id"]
 
-    def upload_reel(self, file_path, caption: str, share_to_feed: bool = True) -> str:
+    def upload_reel(self, file_path, caption: str, share_to_feed: bool = True, cover_url: str = "") -> str:
         """Facebook token: sends the file straight from this PC (resumable upload)."""
         from pathlib import Path
 
@@ -178,6 +183,7 @@ class Instagram:
             media_type="REELS",
             upload_type="resumable",
             caption=caption,
+            cover_url=cover_url,
             share_to_feed="true" if share_to_feed else "false",
         )
         container_id = data["id"]
@@ -218,10 +224,28 @@ class Instagram:
 
     def publish(self, container_id: str) -> str:
         data = self._post(f"{self._uid()}/media_publish", creation_id=container_id)
+        # Instagram can publish while dropping part of the request, most often the caption
+        # when it "fails an integrity check". It then says so in config_issue.
+        self.last_publish_issue = str(data.get("config_issue") or "")
         return data["id"]
 
+    def comment(self, media_id: str, message: str) -> str:
+        return self._post(f"{media_id}/comments", message=message).get("id", "")
+
     def permalink(self, media_id: str) -> str:
+        return self.media_info(media_id).get("permalink", "")
+
+    def set_caption(self, media_id: str, caption: str) -> dict:
+        """Tries to change the caption of a published post (used when Instagram dropped it)."""
+        return self._post(media_id, caption=caption)
+
+    def recent_media(self, limit: int = 5) -> list[dict]:
+        data = self._get(f"{self._uid()}/media", fields="id,caption,media_product_type,permalink,timestamp",
+                         limit=str(limit))
+        return data.get("data", [])
+
+    def media_info(self, media_id: str) -> dict:
         try:
-            return self._get(media_id, fields="permalink").get("permalink", "")
+            return self._get(media_id, fields="permalink,caption")
         except InstagramError:
-            return ""
+            return {}

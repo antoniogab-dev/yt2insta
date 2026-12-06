@@ -9,6 +9,8 @@ MAX_HASHTAGS = 30  # Instagram limit per post
 MAX_MENTIONS = 20
 
 _HASHTAG = re.compile(r"(?<!\w)#\w+", re.UNICODE)
+_MENTION = re.compile(r"(?<![\w@])@(?=[\w.])", re.UNICODE)
+ZERO_WIDTH = "\u2060"  # invisible "word joiner"
 
 
 class _SafeDict(dict):
@@ -16,8 +18,13 @@ class _SafeDict(dict):
         return "{" + key + "}"
 
 
-def build_caption(template: str, title: str, description: str, url: str = "") -> str:
+def build_caption(template: str, title: str, description: str, url: str = "", plain_mentions: bool = True) -> str:
     text = template.format_map(_SafeDict(title=title or "", description=description or "", url=url))
+    if plain_mentions:
+        # Instagram's API silently drops the whole caption when it @mentions handles it
+        # can't tag (e.g. a TikTok or YouTube handle). An invisible character after
+        # the @ keeps the text looking the same but stops it from being a mention.
+        text = _MENTION.sub("@" + ZERO_WIDTH, text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
     # Drop hashtags past the 30th: Instagram refuses the whole post otherwise.

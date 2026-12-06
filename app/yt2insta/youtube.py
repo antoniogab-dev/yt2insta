@@ -179,3 +179,66 @@ def looks_like_short(info: dict) -> bool:
     width, height = info.get("width") or 0, info.get("height") or 0
     duration = info.get("duration") or 0
     return bool(width and height and height >= width and duration and duration <= 180)
+
+
+def best_thumbnail(info: dict) -> str:
+    """The video's thumbnail (the custom one, if you uploaded one) as a public JPEG URL.
+
+    Prefers YouTube's "original aspect ratio" version (vertical for Shorts); otherwise
+    the biggest JPEG. Instagram crops the middle 9:16 part, which on a 16:9 Short
+    thumbnail is exactly the vertical video area.
+    """
+    candidates = []
+    for thumb in info.get("thumbnails") or []:
+        url = thumb.get("url") or ""
+        if ".jpg" not in url.split("?")[0][-5:] or "i.ytimg.com" not in url:
+            continue
+        width, height = thumb.get("width") or 0, thumb.get("height") or 0
+        vertical = height > width > 0 or "/oar" in url
+        candidates.append((vertical, width * height, thumb.get("preference") or 0, url))
+    if not candidates:
+        video_id = info.get("id")
+        return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg" if video_id else ""
+    return max(candidates)[3]
+
+
+_CROP = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+
+
+def make_cover(info: dict, folder: Path) -> Path | None:
+    """Turns the YouTube thumbnail into a 1080x1920 (9:16) JPEG for the Reel cover.
+
+    Cuts away black bars, then zooms in until the picture fills the whole vertical
+    frame (cropping the sides), the way Reels covers look. Returns None on failure.
+    """
+    url = best_thumbnail(info)
+    if not url:
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / "thumbnail_source.jpg"
+    target = folder / "cover.jpg"
+    try:
+        with _client() as client:
+            response = client.get(url, follow_redirects=True)
+            response.raise_for_status()
+        source.write_bytes(response.content)
+        ffmpeg = ffmpeg_path()
+        detect = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(source), "-vf", "cropdetect=limit=0.1:round=2:reset=0", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        found = _CROP.findall(detect.stderr)
+        filters = []
+        if found:
+            w, h, x, y = (int(v) for v in found[-1])
+            if w > 0 and h > 0:
+                filters.append(f"crop={w}:{h}:{x}:{y}")
+        filters += ["scale=1080:1920:force_original_aspect_ratio=increase", "crop=1080:1920", "setsar=1"]
+        subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", str(source), "-vf", ",".join(filters),
+             "-q:v", "2", "-pix_fmt", "yuvj420p", str(target)],
+            check=True,
+        )
+        return target if target.exists() else None
+    except Exception:
+        return None

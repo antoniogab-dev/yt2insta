@@ -95,6 +95,42 @@ def cmd_check(config: Config, log) -> int:
     return 0 if ok else 1
 
 
+def cmd_diagnose(config: Config, log) -> int:
+    """Looks into why captions go missing. Changes only the caption of the newest reposted Reel."""
+    reposter = Reposter(config, log=log)
+    ig = reposter.instagram
+    account = reposter.prepare_account()
+    log(f"Account @{account.username} ({account.user_id}), host {'graph.facebook.com' if ig.facebook else 'graph.instagram.com'}")
+    if ig.facebook:
+        try:
+            info = ig.token_info()
+            log(f"Token: type={info.get('type')} app={info.get('application')} valid={info.get('is_valid')}")
+            log(f"Token permissions: {', '.join(info.get('scopes') or []) or '(none listed)'}")
+        except Exception as error:
+            log(f"Token info failed: {error}")
+    try:
+        for media in ig.recent_media():
+            caption = (media.get("caption") or "").replace("\n", " / ")[:60]
+            log(f"Recent: {media.get('timestamp', '')[:16]} {media.get('media_product_type')} "
+                f"{media.get('permalink')} caption={caption!r}")
+    except Exception as error:
+        log(f"Reading recent posts failed: {error}")
+    rows = [r for r in reposter.store.history(50) if r["status"] == "posted" and r["ig_media_id"]]
+    if not rows:
+        log("No reposted Reel to test with.")
+        return 0
+    row = rows[0]
+    log(f"Trying to set the caption of {row['permalink'] or row['ig_media_id']} through the API...")
+    try:
+        result = ig.set_caption(row["ig_media_id"], "Teste de legenda do yt2insta (editada pela API)")
+        log(f"Answer: {result}")
+    except Exception as error:
+        log(f"Answer: {error}")
+    after = ig.media_info(row["ig_media_id"])
+    log(f"Caption now: {after.get('caption')!r}")
+    return 0
+
+
 def cmd_run(config: Config, log, once: bool) -> int:
     problems = config.problems()
     if problems:
@@ -125,8 +161,9 @@ def cmd_run(config: Config, log, once: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="yt2insta", description="Reposts YouTube Shorts as Instagram Reels.")
-    parser.add_argument("command", nargs="?", default="run", choices=["run", "check", "once", "post", "history"])
+    parser.add_argument("command", nargs="?", default="run", choices=["run", "check", "once", "post", "history", "diagnose"])
     parser.add_argument("url", nargs="?", help="Short link (only for 'post')")
+    parser.add_argument("--caption", help="use this caption instead (only for 'post', good for tests)")
     parser.add_argument("--env", default=str(ROOT / ".env"), help="settings file")
     args = parser.parse_args(argv)
 
@@ -141,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check(config, log)
     if args.command in {"run", "once"}:
         return cmd_run(config, log, once=args.command == "once")
+    if args.command == "diagnose":
+        return cmd_diagnose(config, log)
     if args.command == "history":
         rows = Reposter(config, log=log).store.history()
         if not rows:
@@ -163,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as error:
             log(f"Instagram problem: {error}")
             return 1
-        return 0 if reposter.repost(video_id_from(args.url)) else 1
+        return 0 if reposter.repost(video_id_from(args.url), caption_override=args.caption) else 1
     return 0
 
 

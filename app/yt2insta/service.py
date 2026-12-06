@@ -99,7 +99,8 @@ class Reposter:
                 posted += 1
         return posted
 
-    def repost(self, video_id: str, title: str = "", description: str = "", require_short: bool = False) -> bool:
+    def repost(self, video_id: str, title: str = "", description: str = "", require_short: bool = False,
+               caption_override: str | None = None) -> bool:
         """Downloads one video and publishes it as a Reel. Returns True when it was posted."""
         work = self.config.data_dir / "downloads" / video_id
         try:
@@ -113,23 +114,47 @@ class Reposter:
                 return False
 
             caption = build_caption(self.config.caption_template, title, description,
-                                    youtube.WATCH_URL.format(video_id=video_id))
+                                    youtube.WATCH_URL.format(video_id=video_id), self.config.plain_mentions)
+            if caption_override is not None:
+                caption = caption_override
+            preview = caption.replace("\n", " / ")[:80]
+            self.log(f"Caption ({len(caption)} characters): {preview}{'...' if len(caption) > 80 else ''}")
+            cover_file = youtube.make_cover(info, work) if self.config.use_youtube_thumbnail else None
+            if self.config.use_youtube_thumbnail and cover_file is None:
+                self.log("Could not prepare the cover; Instagram will use the first frame.")
+            covers = [cover_file] if cover_file else []
             container = None
             if self.instagram.uploads_directly:
                 self.log("Sending to Instagram...")
                 try:
-                    container = self.instagram.upload_reel(path, caption, self.config.share_to_feed)
-                    self.instagram.wait_until_ready(container, log=self.log)
+                    with hosting.public_urls(covers, self.config.hosting, self.config.data_dir / "bin", self.log) as urls:
+                        container = self.instagram.upload_reel(path, caption, self.config.share_to_feed,
+                                                               urls[0] if urls else "")
+                        self.instagram.wait_until_ready(container, log=self.log)
                 except InstagramError as error:
                     self.log(f"Direct upload did not work ({error}). Trying with a temporary address...")
                     container = None
             if container is None:
-                with hosting.public_url(path, self.config.hosting, self.config.data_dir / "bin", self.log) as url:
+                with hosting.public_urls([path, *covers], self.config.hosting, self.config.data_dir / "bin",
+                                         self.log) as urls:
                     self.log("Sending to Instagram...")
-                    container = self.instagram.create_reel(url, caption, self.config.share_to_feed)
+                    container = self.instagram.create_reel(urls[0], caption, self.config.share_to_feed,
+                                                           urls[1] if len(urls) > 1 else "")
                     self.instagram.wait_until_ready(container, log=self.log)
             media_id = self.instagram.publish(container)
-            link = self.instagram.permalink(media_id)
+            posted = self.instagram.media_info(media_id)
+            link = posted.get("permalink", "")
+            issue = getattr(self.instagram, "last_publish_issue", "")
+            if issue:
+                self.log(f"Instagram reported: {issue}")
+            if caption and (issue == "CAPTION_NOT_ATTACHED" or (posted and not posted.get("caption"))):
+                self.log("Instagram published the Reel without the caption (it failed Instagram's own check).")
+                if self.config.caption_as_comment:
+                    try:
+                        self.instagram.comment(media_id, caption)
+                        self.log("Posted the caption as the first comment instead.")
+                    except Exception as error:
+                        self.log(f"Could not post the caption as a comment either: {error}")
             self.store.mark(video_id, "posted", title, ig_media_id=media_id, permalink=link)
             self.log(f"Posted on Instagram: {link or media_id}")
             return True
