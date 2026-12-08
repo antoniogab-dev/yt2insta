@@ -139,11 +139,16 @@ def cmd_run(config: Config, log, once: bool) -> int:
         log("Run 'check' after filling in the .env file.")
         return 1
     reposter = Reposter(config, log=log)
-    try:
-        reposter.prepare_account()
-    except Exception as error:
-        log(f"Instagram problem: {error}")
-        return 1
+    while True:
+        try:
+            reposter.prepare_account()
+            break
+        except Exception as error:
+            log(f"Instagram problem: {error}")
+            if once:
+                return 1
+            log(f"Trying again in {config.check_every_minutes} min (the window can stay open).")
+            time.sleep(config.check_every_minutes * 60)
     if not once:
         log(f"Watching the channel every {config.check_every_minutes} min. Close this window to stop.")
     while True:
